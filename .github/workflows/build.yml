@@ -7,7 +7,7 @@ on:
 
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -21,23 +21,15 @@ jobs:
       matrix:
         go-version: [ 1.23.x ]
         goarch: [ "amd64", "386" ]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - name: Install Go
-        uses: actions/setup-go@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go-version }}
         env:
           GOARCH: ${{ matrix.goarch }}
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
-      - name: Test
+      - name: test
         env:
           GOARCH: ${{ matrix.goarch }}
         run: go test $([[ "x$GOARCH" == "xamd64" ]] && echo "-race" || echo "" ) ./...
