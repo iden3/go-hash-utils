@@ -29,7 +29,9 @@ func WithFrameSize(frameSize int) Option {
 	}
 }
 
-// HashBytes returns a sponge hash of a msg byte slice split into blocks of 31 bytes
+// HashBytes returns a Poseidon sponge hash of a msg byte slice split into
+// blocks of 31 bytes. Potentially could be extended with other hash function
+// instead of Poseidon in the future.
 func HashBytes(msg []byte, opts ...Option) (*big.Int, error) {
 	o := options{frameSize: defaultFrameSize}
 	for _, fn := range opts {
@@ -89,7 +91,9 @@ func HashBytes(msg []byte, opts ...Option) (*big.Int, error) {
 	return hash, nil
 }
 
-// Hash returns a sponge hash of inputs using Poseidon with configurable frame size
+// Hash returns a sponge hash of inputs using Poseidon with configurable
+// frame size. Potentially could be extended with other hash function
+// instead of Poseidon in the future.
 func Hash(inputs []*big.Int, opts ...Option) (*big.Int, error) {
 	o := options{frameSize: defaultFrameSize}
 	for _, fn := range opts {
