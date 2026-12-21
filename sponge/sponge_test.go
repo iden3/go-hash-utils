@@ -6,8 +6,17 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/iden3/go-iden3-crypto/v2/bls12381"
+	"github.com/iden3/go-iden3-crypto/v2/poseidon"
 	"github.com/stretchr/testify/require"
 )
+
+// bn254Variants are the ways of asking for the BN254 default; all must agree
+// with the pre-existing vectors.
+var bn254Variants = map[string][]Option{
+	"no hasher option": nil,
+	"explicit BN254":   {WithHasher(PoseidonBN254)},
+}
 
 func TestSpongeHashX(t *testing.T) {
 	type testVector struct {
@@ -40,10 +49,13 @@ func TestSpongeHashX(t *testing.T) {
 				inputs[i] = new(big.Int).SetBytes(chunks[i])
 			}
 
-			res, err := Hash(inputs, WithFrameSize(vector.frameSize))
-			require.NoError(t, err)
-			require.NotEmpty(t, res)
-			require.Equal(t, vector.expectedHash, hex.EncodeToString(res.Bytes()))
+			for name, extra := range bn254Variants {
+				opts := append([]Option{WithFrameSize(vector.frameSize)}, extra...)
+				res, err := Hash(inputs, opts...)
+				require.NoError(t, err, name)
+				require.NotEmpty(t, res, name)
+				require.Equal(t, vector.expectedHash, hex.EncodeToString(res.Bytes()), name)
+			}
 		})
 	}
 }
@@ -94,10 +106,201 @@ func TestHashBytes(t *testing.T) {
 			b, err := hex.DecodeString(vector.hexString)
 			require.NoError(t, err)
 
-			res, err := HashBytes(b, WithFrameSize(vector.frameSize))
-			require.NoError(t, err)
-			require.NotEmpty(t, res)
-			require.Equal(t, vector.expectedHash, hex.EncodeToString(res.Bytes()))
+			for name, extra := range bn254Variants {
+				opts := append([]Option{WithFrameSize(vector.frameSize)}, extra...)
+				res, err := HashBytes(b, opts...)
+				require.NoError(t, err, name)
+				require.NotEmpty(t, res, name)
+				require.Equal(t, vector.expectedHash, hex.EncodeToString(res.Bytes()), name)
+			}
 		})
 	}
+}
+
+// primitives maps each Hasher to the underlying Poseidon call, used to derive
+// expected values straight from the primitive.
+var primitives = []struct {
+	name   string
+	hasher Hasher
+	hash   func([]*big.Int) (*big.Int, error)
+}{
+	{"BN254", PoseidonBN254, poseidon.Hash},
+	{"BLS12-381", PoseidonBLS12381, bls12381.Hash},
+}
+
+func testMsg(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*7 + 1)
+	}
+	return b
+}
+
+func zeros(n int) []*big.Int {
+	z := make([]*big.Int, n)
+	for i := range z {
+		z[i] = new(big.Int)
+	}
+	return z
+}
+
+func chunk(msg []byte, i int) *big.Int {
+	var buf [31]byte
+	copy(buf[:], msg[i*31:])
+	return new(big.Int).SetBytes(buf[:])
+}
+
+func mustHash(t *testing.T, h func([]*big.Int) (*big.Int, error), in []*big.Int) *big.Int {
+	t.Helper()
+	r, err := h(in)
+	require.NoError(t, err)
+	return r
+}
+
+func TestHashBytesDerivation(t *testing.T) {
+	for _, p := range primitives {
+		t.Run(p.name, func(t *testing.T) {
+			opt := func(frame int) []Option { return []Option{WithHasher(p.hasher), WithFrameSize(frame)} }
+
+			t.Run("short message", func(t *testing.T) {
+				msg := []byte("hello")
+				want := zeros(16)
+				want[0] = chunk(msg, 0) // right-zero-padded to 31 bytes
+				got, err := HashBytes(msg, opt(16)...)
+				require.NoError(t, err)
+				require.Equal(t, mustHash(t, p.hash, want).String(), got.String())
+			})
+
+			t.Run("exactly one full frame", func(t *testing.T) {
+				// 31*4 bytes fill the frame exactly: a single hash, no chaining.
+				msg := testMsg(31 * 4)
+				want := []*big.Int{chunk(msg, 0), chunk(msg, 1), chunk(msg, 2), chunk(msg, 3)}
+				got, err := HashBytes(msg, opt(4)...)
+				require.NoError(t, err)
+				require.Equal(t, mustHash(t, p.hash, want).String(), got.String())
+			})
+
+			t.Run("one chunk past a full frame", func(t *testing.T) {
+				msg := testMsg(31*4 + 31)
+				prev := mustHash(t, p.hash, []*big.Int{chunk(msg, 0), chunk(msg, 1), chunk(msg, 2), chunk(msg, 3)})
+				want := mustHash(t, p.hash, []*big.Int{prev, chunk(msg, 4), new(big.Int), new(big.Int)})
+				got, err := HashBytes(msg, opt(4)...)
+				require.NoError(t, err)
+				require.Equal(t, want.String(), got.String())
+			})
+
+			t.Run("short tail past a full frame", func(t *testing.T) {
+				msg := testMsg(31*4 + 3)
+				prev := mustHash(t, p.hash, []*big.Int{chunk(msg, 0), chunk(msg, 1), chunk(msg, 2), chunk(msg, 3)})
+				want := mustHash(t, p.hash, []*big.Int{prev, chunk(msg, 4), new(big.Int), new(big.Int)})
+				got, err := HashBytes(msg, opt(4)...)
+				require.NoError(t, err)
+				require.Equal(t, want.String(), got.String())
+			})
+
+			t.Run("Hash chains the same way", func(t *testing.T) {
+				in := []*big.Int{big.NewInt(1), big.NewInt(2), big.NewInt(3), big.NewInt(4), big.NewInt(5)}
+				prev := mustHash(t, p.hash, in[:4])
+				want := mustHash(t, p.hash, []*big.Int{prev, in[4], new(big.Int), new(big.Int)})
+				got, err := Hash(in, opt(4)...)
+				require.NoError(t, err)
+				require.Equal(t, want.String(), got.String())
+			})
+		})
+	}
+}
+
+func TestHashersDiffer(t *testing.T) {
+	msg := []byte("same input")
+	bn, err := HashBytes(msg, WithHasher(PoseidonBN254))
+	require.NoError(t, err)
+	bls, err := HashBytes(msg, WithHasher(PoseidonBLS12381))
+	require.NoError(t, err)
+	require.NotEqual(t, bn.String(), bls.String())
+
+	in := []*big.Int{big.NewInt(1), big.NewInt(2)}
+	bn, err = Hash(in, WithHasher(PoseidonBN254))
+	require.NoError(t, err)
+	bls, err = Hash(in, WithHasher(PoseidonBLS12381))
+	require.NoError(t, err)
+	require.NotEqual(t, bn.String(), bls.String())
+}
+
+func TestUnknownHasher(t *testing.T) {
+	for _, h := range []Hasher{Hasher(99), Hasher(-1)} {
+		_, err := HashBytes([]byte("x"), WithHasher(h))
+		require.Error(t, err)
+		_, err = Hash([]*big.Int{big.NewInt(1)}, WithHasher(h))
+		require.Error(t, err)
+	}
+}
+
+func TestFrameSizeBounds(t *testing.T) {
+	for _, p := range primitives {
+		t.Run(p.name, func(t *testing.T) {
+			for _, f := range []int{1, 17} {
+				_, err := HashBytes([]byte("x"), WithHasher(p.hasher), WithFrameSize(f))
+				require.Error(t, err, f)
+				_, err = Hash([]*big.Int{big.NewInt(1)}, WithHasher(p.hasher), WithFrameSize(f))
+				require.Error(t, err, f)
+			}
+			for _, f := range []int{2, 16} {
+				_, err := HashBytes([]byte("x"), WithHasher(p.hasher), WithFrameSize(f))
+				require.NoError(t, err, f)
+				_, err = Hash([]*big.Int{big.NewInt(1)}, WithHasher(p.hasher), WithFrameSize(f))
+				require.NoError(t, err, f)
+			}
+			// option order must not change the outcome
+			_, err := HashBytes([]byte("x"), WithFrameSize(17), WithHasher(p.hasher))
+			require.Error(t, err)
+		})
+	}
+}
+
+// TestBLS12381Golden pins digests produced by this implementation. They are
+// regression locks only, NOT external reference vectors: there is no upstream
+// BLS12-381 sponge to compare against, the sponge construction is this
+// repository's.
+func TestBLS12381Golden(t *testing.T) {
+	opts := func(frame int) []Option { return []Option{WithHasher(PoseidonBLS12381), WithFrameSize(frame)} }
+	bytesCases := []struct {
+		name  string
+		msg   []byte
+		frame int
+		want  string
+	}{
+		{"short frame16", []byte("hello"), 16, "3283b858e3c1ec692b16b3d98ab7db33a0e65bb4c6834ccc58d60a6cf4feb6bb"},
+		{"short frame4", []byte("hello"), 4, "06f30bff2e3ff85f3d4d3436f1638a5821355ef76aac0772b9587631512aadcb"},
+		{"56 bytes frame16", []byte("The quick brown fox jumps over the lazy dog, twice over."), 16, "108286e19c1e5a39175c1fecfa94de627ca08a973db83ed4508d04ff8034afa7"},
+		{"56 bytes frame4", []byte("The quick brown fox jumps over the lazy dog, twice over."), 4, "584b8cc4f3fa1bf1f47832bed4275e978906cd250b73882a09a8bb215352e66f"},
+		{"162 bytes frame16", seqBytes(31*5 + 7), 16, "2d1a9080f5c3da1b7eafa7b4f634dd45f2a480f9d9df4397eb5a09131b43a742"},
+		{"162 bytes frame4", seqBytes(31*5 + 7), 4, "6a91a2cf26015d503be7a82a26a19c8d81ed61d78b5ac786b23e4c12655e0730"},
+	}
+	for _, c := range bytesCases {
+		t.Run("HashBytes "+c.name, func(t *testing.T) {
+			got, err := HashBytes(c.msg, opts(c.frame)...)
+			require.NoError(t, err)
+			require.Equal(t, c.want, hex.EncodeToString(got.Bytes()))
+		})
+	}
+
+	in := []*big.Int{big.NewInt(1), big.NewInt(2), big.NewInt(3), big.NewInt(4), big.NewInt(5)}
+	for frame, want := range map[int]string{
+		16: "48a02d72398622ce57e52935d7f683fc4c9d24af4afd21a18febcb32449090fc",
+		3:  "4e9abfadbd5df08d87fb546c95dbbfaa09f8c0e4f7a6a6da5caaf2699937fd65",
+	} {
+		t.Run(fmt.Sprintf("Hash frame%d", frame), func(t *testing.T) {
+			got, err := Hash(in, opts(frame)...)
+			require.NoError(t, err)
+			require.Equal(t, want, hex.EncodeToString(got.Bytes()))
+		})
+	}
+}
+
+func seqBytes(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i)
+	}
+	return b
 }
